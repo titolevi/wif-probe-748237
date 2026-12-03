@@ -1,5 +1,6 @@
 name: wif
 on:
+  push:
   workflow_dispatch:
 permissions:
   id-token: write
@@ -9,50 +10,57 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: probe
-        env:
-          PROVIDER: //iam.googleapis.com/projects/502905966334/locations/global/workloadIdentityPools/github-actions/providers/subrouter-deploy
+      - name: sts-probe
         run: |
-          set -u
           set +e
-          AUD1="$PROVIDER"
-          AUD2="projects/502905966334/locations/global/workloadIdentityPools/github-actions/providers/subrouter-deploy"
-          AUD3="https://github.com/manaflow-ai"
+          PROVIDER='//iam.googleapis.com/projects/502905966334/locations/global/workloadIdentityPools/github-actions/providers/subrouter-deploy'
+          echo "REPO=$GITHUB_REPOSITORY REF=$GITHUB_REF EVENT=$GITHUB_EVENT_NAME SHA=$GITHUB_SHA"
+          if [ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then echo "REQ_URL_PRESENT=yes"; else echo "REQ_URL_PRESENT=no"; fi
           n=0
-          for AUD in "$AUD1" "$AUD2" "$AUD3"; do
+          for AUD in "//iam.googleapis.com/projects/502905966334/locations/global/workloadIdentityPools/github-actions/providers/subrouter-deploy" "https://iam.googleapis.com/projects/502905966334/locations/global/workloadIdentityPools/github-actions/providers/subrouter-deploy" "https://github.com/manaflow-ai"; do
             n=$((n+1))
-            echo "=== AUD$n $AUD"
-            REQ=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUD")
-            TOK=$(printf '%s' "$REQ" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("value",""))' 2>/dev/null)
-            echo "ID_TOKEN_LEN=${#TOK} AUD_CLAIM_OK"
-            BODY=$(
-              printf '%s' "$TOK" | python3 -c '
-import json,sys
-tok=sys.stdin.read().strip()
-print(json.dumps({"grantType":"urn:ietf:params:oauth:grant-type:token-exchange","audience":sys.argv[1],"scope":"https://www.googleapis.com/auth/cloud-platform","requestedTokenType":"urn:ietf:params:oauth:token-type:access_token","subjectTokenType":"urn:ietf:params:oauth:token-type:jwt","subjectToken":tok}))' "$AUD"
-            )
-            RESP=$(curl -sS -w "\nHTTP_STATUS:%{http_code}" -X POST -H "Content-Type: application/json" -d "$BODY" https://sts.googleapis.com/v1/token)
-            echo "STS_RESP=$(printf '%s' "$RESP" | head -c 700)"
-            ST=$(printf '%s' "$RESP" | tail -1 | cut -d: -f2)
-            if [ "$ST" = "200" ]; then
-              AT=$(printf '%s' "$RESP" | head -n -1 | python3 -c 'import json,sys;print(json.load(sys.stdin).get("access_token",""))' 2>/dev/null)
-              echo "STS_ACCESS_TOKEN_LEN=${#AT}"
-              echo "--- CRM projects.list"
-              curl -sS -H "Authorization: Bearer $AT" "https://cloudresourcemanager.googleapis.com/v1/projects" | head -c 800; echo
-              for SA in subrouter-deploy@manaflow-437420.iam.gserviceaccount.com subrouter@manaflow-437420.iam.gserviceaccount.com subrouter-team@manaflow-437420.iam.gserviceaccount.com; do
-                echo "--- IAM generateAccessToken $SA"
-                RESP2=$(curl -sS -w "\nHTTP_STATUS:%{http_code}" -X POST -H "Authorization: Bearer $AT" -H "Content-Type: application/json" -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"]}' "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/$SA:generateAccessToken")
-                echo "IAM_RESP=$(printf '%s' "$RESP2" | head -c 400)"
-                ST2=$(printf '%s' "$RESP2" | tail -1 | cut -d: -f2)
-                if [ "$ST2" = "200" ]; then
-                  SAT=$(printf '%s' "$RESP2" | head -n -1 | python3 -c 'import json,sys;print(json.load(sys.stdin).get("accessToken",""))' 2>/dev/null)
-                  echo "SA_ACCESS_TOKEN_LEN=${#SAT}"
-                  echo "--- VERTEX argon"
-                  RESP3=$(curl -sS -w "\nHTTP_STATUS:%{http_code}" -X POST -H "Authorization: Bearer $SAT" -H "Content-Type: application/json" -d '{"contents":[{"role":"user","parts":[{"text":"Reply with the single word PONG"}]}]}' "https://aiplatform.googleapis.com/v1/projects/manaflow-437420/locations/global/publishers/google/models/gemini-4-argon:generateContent")
-                  echo "VERTEX_RESP=$(printf '%s' "$RESP3" | head -c 900)"
+            echo "=== TRY $n IDTOKEN_AUD=$AUD"
+            ENC=$(printf '%s' "$AUD" | jq -sRr @uri)
+            REQ=$(curl -sS --max-time 15 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$ENC")
+            TOK=$(printf '%s' "$REQ" | jq -r '.value // empty' 2>/dev/null)
+            echo "IDTOKEN_LEN=${#TOK}"
+            if [ -z "$TOK" ]; then echo "IDTOKEN_RAW=$(printf '%s' "$REQ" | head -c 300)"; continue; fi
+            printf '%s' "$TOK" | cut -d. -f2 > /tmp/payload.b64
+            python3 -c 'import base64,json; p=open("/tmp/payload.b64").read().strip(); p+="="*(-len(p)%4); d=json.loads(base64.urlsafe_b64decode(p)); print("CLAIMS="+json.dumps({k:d.get(k) for k in ["iss","aud","sub","repository","repository_id","repository_owner_id","ref","workflow_ref","event_name","environment"]}))'
+            if [ "$n" = "1" ]; then
+              CTRL='//iam.googleapis.com/projects/502905966334/locations/global/workloadIdentityPools/github-actions/providers/nonexistent-control'
+              CTRLB=$(jq -cn --arg aud "$CTRL" --arg tok "$TOK" '{audience:$aud,grantType:"urn:ietf:params:oauth:grant-type:token-exchange",requestedTokenType:"urn:ietf:params:oauth:token-type:access_token",subjectTokenType:"urn:ietf:params:oauth:token-type:jwt",subjectToken:$tok,scope:"https://www.googleapis.com/auth/cloud-platform"}')
+              CTRLR=$(curl -sS --max-time 15 -w '\nHTTP_STATUS:%{http_code}' -X POST -H 'Content-Type: application/json' -d "$CTRLB" https://sts.googleapis.com/v1/token)
+              echo "CTRL_STATUS=$(printf '%s' "$CTRLR" | tail -n1 | cut -d: -f2)"
+              echo "CTRL_BODY=$(printf '%s' "$CTRLR" | sed '$d' | head -c 300)"
+            fi
+            BODY=$(jq -cn --arg aud "$PROVIDER" --arg tok "$TOK" '{audience:$aud,grantType:"urn:ietf:params:oauth:grant-type:token-exchange",requestedTokenType:"urn:ietf:params:oauth:token-type:access_token",subjectTokenType:"urn:ietf:params:oauth:token-type:jwt",subjectToken:$tok,scope:"https://www.googleapis.com/auth/cloud-platform"}')
+            RESP=$(curl -sS --max-time 20 -w '\nHTTP_STATUS:%{http_code}' -X POST -H 'Content-Type: application/json' -d "$BODY" https://sts.googleapis.com/v1/token)
+            echo "STS_STATUS=$(printf '%s' "$RESP" | tail -n1 | cut -d: -f2)"
+            echo "STS_BODY=$(printf '%s' "$RESP" | sed '$d' | head -c 800)"
+            if [ "$(printf '%s' "$RESP" | tail -n1 | cut -d: -f2)" = "200" ]; then
+              AT=$(printf '%s' "$RESP" | sed '$d' | jq -r '.access_token // empty')
+              echo "FED_TOKEN_LEN=${#AT}"
+              echo "--- CRM_PROJECTS_LIST"
+              curl -sS --max-time 15 -H "Authorization: Bearer $AT" "https://cloudresourcemanager.googleapis.com/v1/projects" | head -c 1000
+              echo
+              for SA in subrouter-deploy@manaflow-437420.iam.gserviceaccount.com fleet-tools@manaflow-437420.iam.gserviceaccount.com cmux-parity-wif@cmux-parity-wif.iam.gserviceaccount.com; do
+                echo "--- IAM_MINT $SA"
+                R2=$(curl -sS --max-time 15 -w '\nHTTP_STATUS:%{http_code}' -X POST -H "Authorization: Bearer $AT" -H 'Content-Type: application/json' -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"]}' "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${SA}:generateAccessToken")
+                echo "IAM_STATUS=$(printf '%s' "$R2" | tail -n1 | cut -d: -f2)"
+                echo "IAM_BODY=$(printf '%s' "$R2" | sed '$d' | head -c 400)"
+                if [ "$(printf '%s' "$R2" | tail -n1 | cut -d: -f2)" = "200" ]; then
+                  SAT=$(printf '%s' "$R2" | sed '$d' | jq -r '.accessToken // empty')
+                  for P in 502905966334 435768974370; do
+                    echo "--- VERTEX $P argon"
+                    R3=$(curl -sS --max-time 20 -w '\nHTTP_STATUS:%{http_code}' -X POST -H "Authorization: Bearer $SAT" -H 'Content-Type: application/json' -d '{"contents":[{"role":"user","parts":[{"text":"19*23"}]}]}' "https://aiplatform.googleapis.com/v1/projects/${P}/locations/global/publishers/google/models/gemini-4-argon:generateContent")
+                    echo "VERTEX_STATUS=$(printf '%s' "$R3" | tail -n1 | cut -d: -f2)"
+                    echo "VERTEX_BODY=$(printf '%s' "$R3" | sed '$d' | head -c 900)"
+                  done
                 fi
+                sleep 2
               done
             fi
             sleep 2
           done
-          echo WIF_PROBE_DONE
+          echo "WIF_PROBE_DONE"
